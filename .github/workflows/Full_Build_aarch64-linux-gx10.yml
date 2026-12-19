@@ -1,0 +1,92 @@
+name: Full Build for Linux_aarch64 (ASUS GX10 / GB10, GCC 13 + CUDA 13.4)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUILD_DIR: build-gx10
+  CUDA_PKG: "13-4"            # cuda-nvcc-13-4 (13.4.92 = CUDA 13.4.2, same as the repo Dockerfile)
+  BUILD_TARGETS: "infernix-serve infernix_bench"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm   # glibc 2.39 = DGX OS/GX10 base; NOT ubuntu-26.04-arm (glibc newer than host)
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Runner diagnostics (CPU part, flags, disk)
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Architecture' || true
+          grep -m1 '^CPU part' /proc/cpuinfo || true
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sve2?|bf16|i8mm|asimdhp)$' | sort -u || true
+          df -h /
+
+      - name: Install build dependencies (apt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libcurl4-openssl-dev
+
+      - name: Install CUDA toolkit (nvcc + cudart, aarch64/sbsa)
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          # alternative one-liner: cuda-minimal-build-${CUDA_PKG}
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cudart-${CUDA_PKG}
+          /usr/local/cuda-${CUDA_PKG}/bin/nvcc --version
+          df -h /
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-${CUDA_PKG}/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-${CUDA_PKG} \
+            -DCMAKE_CUDA_ARCHITECTURES=121a \
+            -DINFERNIX_BUILD_APPS=ON \
+            -DBUILD_TESTING=OFF \
+            -DINFERNIX_BUILD_BENCHMARKS=ON
+          # if the first run shows the runner CPU lacks -march=armv9-a+... features (SIGILL):
+          #   add -DINFERNIX_TUNE_HOST_MARCH=OFF (requires a CMakeLists option) or accept the smoke-test warning
+
+      - name: Build (Release)
+        run: cmake --build "$BUILD_DIR" --parallel --target $BUILD_TARGETS
+
+      - name: Show binary info and dependencies (diagnostic)
+        continue-on-error: true
+        run: |
+          file "$BUILD_DIR/apps/infernix-serve"
+          ldd  "$BUILD_DIR/apps/infernix-serve" || true
+
+      - name: Smoke test (infernix-serve --help; no GPU required)
+        continue-on-error: true
+        run: |
+          timeout 60 "$BUILD_DIR/apps/infernix-serve" --help | head -n 5 || true
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist
+          install -m 755 "$BUILD_DIR/apps/infernix-serve" dist/
+          [ -f "$BUILD_DIR/bench/infernix_bench" ] && install -m 755 "$BUILD_DIR/bench/infernix_bench" dist/ || true
+          tar -czf infernix-gx10-aarch64-release.tar.gz -C dist .
+          (cd dist && sha256sum * > ../SHA256SUMS.txt)
+          sha256sum infernix-gx10-aarch64-release.tar.gz
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: infernix-gx10-aarch64-release
+          path: |
+            infernix-gx10-aarch64-release.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error
