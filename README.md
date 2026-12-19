@@ -28,14 +28,21 @@ Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be
 
 ### Prerequisites
 
-Ubuntu 24.04 LTS (`aarch64`), CUDA 13.0, GCC 13.3:
+Ubuntu 26.04 LTS (`aarch64`, e.g. ASUS Ascent GX10 / GB10), CUDA 13.5, NVIDIA driver R620 open (`nvidia-driver-620-open`), GCC 13+ (Ubuntu 26.04 default: GCC 15):
 
 ```bash
-sudo apt-get update && sudo apt-get install -y \
+# CUDA 13.5 toolkit (aarch64/sbsa) + R620 open driver
+wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/sbsa/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt-get update
+sudo apt-get install -y nvidia-driver-620-open cuda-minimal-build-13-5
+sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
-  libcurl4-openssl-dev
+  libcurl4-openssl-dev libjpeg-turbo8-dev
 ```
+
+Since CUDA 13.4 on Linux the driver is no longer bundled with the toolkit — install it separately (above). CUDA 13.5 corresponds to driver branch R620; CUDA 13.x binaries also run on drivers >= 580 (minor-version compatibility).
 
 ### Build
 
