@@ -1,4 +1,4 @@
-name: Full Build for Linux_aarch64 (ASUS GX10 / GB10, GCC 13 + CUDA 13.4)
+name: Full Build for GX10 (GB10 sm_121a) - Ubuntu 26.04 arm64, CUDA 13.5, target driver R620-open
 
 on:
   workflow_dispatch:
@@ -8,14 +8,17 @@ permissions:
 
 env:
   BUILD_DIR: build-gx10
-  CUDA_PKG: "13-4"            # cuda-nvcc-13-4 (13.4.92 = CUDA 13.4.2, same as the repo Dockerfile)
-  CUDA_DIR: /usr/local/cuda-13.4   # toolkit dir uses a dot; apt package names use a dash
+  CUDA_PKG: "13-5"                # cuda-nvcc-13-5 -> 13.5.79 (CUDA 13.5 Update 1)
+  CUDA_DIR: /usr/local/cuda-13.5  # toolkit dir uses a dot; apt package names use a dash
   BUILD_TARGETS: "infernix-serve infernix_bench"
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm   # glibc 2.39 = DGX OS/GX10 base; NOT ubuntu-26.04-arm (glibc newer than host)
-    timeout-minutes: 240
+    # Ubuntu 26.04.1 / glibc 2.43 = exact ABI match for the GX10 host (Ubuntu Server 26.04.1 LTS).
+    # The artifact is a TUNED build for GB10 (Cortex-X925/A725): CMakeLists keeps
+    # -march=armv9-a+simd+sve+sve2+i8mm+bf16 for host code (maximum performance, no toggle).
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 300
 
     steps:
       - name: Checkout repository
@@ -25,29 +28,44 @@ jobs:
         run: |
           lscpu | grep -E 'Model name|^CPU\(s\)|Architecture' || true
           grep -m1 '^CPU part' /proc/cpuinfo || true
-          grep -m1 -i '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sve2?|bf16|i8mm|asimdhp)$' | sort -u || true
+          # aarch64 cpuinfo uses 'Features', x86_64 uses 'Flags'
+          grep -m1 -iE '^(Flags|Features)' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sve2?|bf16|i8mm|asimdhp|asimd)$' | sort -u || true
           df -h /
 
       - name: Install build dependencies (apt)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+            build-essential cmake ninja-build pkg-config ccache \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
-            libcurl4-openssl-dev
+            libcurl4-openssl-dev libjpeg-turbo8-dev
 
-      - name: Install CUDA toolkit (nvcc + cudart, aarch64/sbsa)
+      - name: Install CUDA toolkit 13.5 (nvcc + cudart, aarch64/sbsa)
         run: |
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/sbsa/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          # alternative one-liner: cuda-minimal-build-${CUDA_PKG}
           # nvtx + profiler-api: headers required by src/core/nvtx.h and cuda_profiler_api.h call sites
           sudo apt-get install -y --no-install-recommends \
             cuda-nvcc-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cudart-${CUDA_PKG} \
             cuda-nvtx-${CUDA_PKG} cuda-profiler-api-${CUDA_PKG}
           "$CUDA_DIR/bin/nvcc" --version
           df -h /
+
+      - name: Show toolchain versions
+        run: |
+          gcc --version | head -1
+          g++ --version | head -1
+          cmake --version | head -1
+          ninja --version
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ccache
+          key: ccache-arm64-${{ hashFiles('**/*.cu', '**/*.cuh', '**/*.cpp', '**/*.h', '**/*.hpp', '**/CMakeLists.txt', '**/cmake/*.cmake') }}
+          restore-keys: |
+            ccache-arm64-
 
       - name: Configure CMake
         run: |
@@ -56,11 +74,14 @@ jobs:
             -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
             -DCUDAToolkit_ROOT="$CUDA_DIR" \
             -DCMAKE_CUDA_ARCHITECTURES=121a \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DINFERNIX_BUILD_APPS=ON \
             -DBUILD_TESTING=OFF \
             -DINFERNIX_BUILD_BENCHMARKS=ON
-          # if the first run shows the runner CPU lacks -march=armv9-a+... features (SIGILL):
-          #   add -DINFERNIX_TUNE_HOST_MARCH=OFF (requires a CMakeLists option) or accept the smoke-test warning
+          # Host CPU tuning stays ON (default in CMakeLists) - this artifact is for GB10 only.
+          # The CI runner CPU may lack SVE2/BF16, so the smoke test below can SIGILL there:
+          # expected and non-fatal (continue-on-error). Real verification runs on the GX10 itself.
 
       - name: Build (Release)
         run: cmake --build "$BUILD_DIR" --parallel --target $BUILD_TARGETS
@@ -70,26 +91,36 @@ jobs:
         run: |
           file "$BUILD_DIR/apps/infernix-serve"
           ldd  "$BUILD_DIR/apps/infernix-serve" || true
+          readelf -d "$BUILD_DIR/apps/infernix-serve" | grep NEEDED || true
+          ccache -s || true
 
-      - name: Smoke test (infernix-serve --help; no GPU required)
+      - name: Smoke test (infernix-serve --help; requires libcuda.so.1)
         continue-on-error: true
         run: |
-          timeout 60 "$BUILD_DIR/apps/infernix-serve" --help | head -n 5 || true
+          # infernix-serve links against libcuda.so.1 (the GPU driver library). Hosted runners
+          # have no driver, so the dynamic loader aborts before any code runs ("cannot open
+          # shared object file") - that is expected and non-fatal here. On a self-hosted GX10
+          # runner (R620-open driver present) the same step performs a real --help check.
+          if ldconfig -p 2>/dev/null | grep -q libcuda.so.1; then
+            timeout 60 "$BUILD_DIR/apps/infernix-serve" --help | head -n 5
+          else
+            echo "SKIP: libcuda.so.1 not present on this runner (no GPU driver); binary is for GX10"
+          fi
 
       - name: Package artifacts
         run: |
           mkdir -p dist
           install -m 755 "$BUILD_DIR/apps/infernix-serve" dist/
           [ -f "$BUILD_DIR/bench/infernix_bench" ] && install -m 755 "$BUILD_DIR/bench/infernix_bench" dist/ || true
-          tar -czf infernix-gx10-aarch64-release.tar.gz -C dist .
+          tar -czf infernix-gx10-aarch64-ubuntu2604-cuda13.5-release.tar.gz -C dist .
           (cd dist && sha256sum * > ../SHA256SUMS.txt)
-          sha256sum infernix-gx10-aarch64-release.tar.gz
+          sha256sum infernix-gx10-aarch64-ubuntu2604-cuda13.5-release.tar.gz
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: infernix-gx10-aarch64-release
+          name: infernix-gx10-ubuntu2604-cuda13.5-release
           path: |
-            infernix-gx10-aarch64-release.tar.gz
+            infernix-gx10-aarch64-ubuntu2604-cuda13.5-release.tar.gz
             SHA256SUMS.txt
           if-no-files-found: error
