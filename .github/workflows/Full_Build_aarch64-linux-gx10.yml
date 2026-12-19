@@ -9,6 +9,7 @@ permissions:
 env:
   BUILD_DIR: build-gx10
   CUDA_PKG: "13-4"            # cuda-nvcc-13-4 (13.4.92 = CUDA 13.4.2, same as the repo Dockerfile)
+  CUDA_DIR: /usr/local/cuda-13.4   # toolkit dir uses a dot; apt package names use a dash
   BUILD_TARGETS: "infernix-serve infernix_bench"
 
 jobs:
@@ -24,7 +25,7 @@ jobs:
         run: |
           lscpu | grep -E 'Model name|^CPU\(s\)|Architecture' || true
           grep -m1 '^CPU part' /proc/cpuinfo || true
-          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sve2?|bf16|i8mm|asimdhp)$' | sort -u || true
+          grep -m1 -i '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sve2?|bf16|i8mm|asimdhp)$' | sort -u || true
           df -h /
 
       - name: Install build dependencies (apt)
@@ -43,15 +44,15 @@ jobs:
           # alternative one-liner: cuda-minimal-build-${CUDA_PKG}
           sudo apt-get install -y --no-install-recommends \
             cuda-nvcc-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cudart-${CUDA_PKG}
-          /usr/local/cuda-${CUDA_PKG}/bin/nvcc --version
+          "$CUDA_DIR/bin/nvcc" --version
           df -h /
 
       - name: Configure CMake
         run: |
           cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-${CUDA_PKG}/bin/nvcc \
-            -DCUDAToolkit_ROOT=/usr/local/cuda-${CUDA_PKG} \
+            -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
+            -DCUDAToolkit_ROOT="$CUDA_DIR" \
             -DCMAKE_CUDA_ARCHITECTURES=121a \
             -DINFERNIX_BUILD_APPS=ON \
             -DBUILD_TESTING=OFF \
