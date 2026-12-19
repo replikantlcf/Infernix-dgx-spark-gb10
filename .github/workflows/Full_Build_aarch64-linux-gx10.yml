@@ -42,8 +42,10 @@ jobs:
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # alternative one-liner: cuda-minimal-build-${CUDA_PKG}
+          # nvtx + profiler-api: headers required by src/core/nvtx.h and cuda_profiler_api.h call sites
           sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cudart-${CUDA_PKG}
+            cuda-nvcc-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cudart-${CUDA_PKG} \
+            cuda-nvtx-${CUDA_PKG} cuda-profiler-api-${CUDA_PKG}
           "$CUDA_DIR/bin/nvcc" --version
           df -h /
 
