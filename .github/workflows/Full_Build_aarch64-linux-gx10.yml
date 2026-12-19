@@ -76,12 +76,30 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES=121a \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DINFERNIX_LINK_JOBS=1 \
             -DINFERNIX_BUILD_APPS=ON \
             -DBUILD_TESTING=OFF \
             -DINFERNIX_BUILD_BENCHMARKS=ON
+          # INFERNIX_LINK_JOBS=1: the CMake default (8) is tuned for the 20-core GB10 host.
+          # On the 16 GB CI runner, concurrent link + nvlink device-link jobs spike memory
+          # (run 50475645751 died at [828/840] with SIGTERM in the final link phase).
+          # The device link runs once per Ninja invocation, so serializing links costs minutes.
           # Host CPU tuning stays ON (default in CMakeLists) - this artifact is for GB10 only.
           # The CI runner CPU may lack SVE2/BF16, so the smoke test below can SIGILL there:
           # expected and non-fatal (continue-on-error). Real verification runs on the GX10 itself.
+
+      - name: Add swap safety net (16 GB RAM runners)
+        run: |
+          # The final link/device-link phase is memory-heavy; an 8 GB swapfile prevents OOM
+          # kills on the hosted runners (run 50475645751 died at [828/840] with SIGTERM).
+          # Skipped if swap is already enabled.
+          if ! swapon --show | grep -q .; then
+            sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          free -h
 
       - name: Build (Release)
         run: cmake --build "$BUILD_DIR" --parallel --target $BUILD_TARGETS
