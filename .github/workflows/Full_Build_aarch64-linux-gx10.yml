@@ -97,11 +97,14 @@ jobs:
           echo "current swap: ${cur_mib:-0} MiB"
           need_mib=$((16384 - ${cur_mib:-0}))
           if [ "${need_mib:-0}" -gt 0 ]; then
-            sudo fallocate -l "${need_mib}M" /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count="$need_mib"
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+            # NB: the runner image already has an ACTIVE /swapfile (~3 GB) - ETXTBSY if we
+            # try to write to that path; use a separate file instead.
+            sudo fallocate -l "${need_mib}M" /swapfile-extra || sudo dd if=/dev/zero of=/swapfile-extra bs=1M count="$need_mib"
+            sudo chmod 600 /swapfile-extra
+            sudo mkswap /swapfile-extra
+            sudo swapon /swapfile-extra
           fi
+          swapon --show
           free -h
 
       - name: Start memory watchdog (logs every 20s during build)
