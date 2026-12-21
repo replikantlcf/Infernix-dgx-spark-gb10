@@ -88,29 +88,45 @@ jobs:
           # The CI runner CPU may lack SVE2/BF16, so the smoke test below can SIGILL there:
           # expected and non-fatal (continue-on-error). Real verification runs on the GX10 itself.
 
-      - name: Add swap safety net (16 GB RAM runners)
+      - name: Top up swap to 16 GB total (16 GB RAM runners)
         run: |
-          # The final link/device-link phase is memory-heavy; an 8 GB swapfile prevents OOM
-          # kills on the hosted runners (run 50475645751 died at [828/840] with SIGTERM).
-          # Skipped if swap is already enabled.
-          if ! swapon --show | grep -q .; then
-            sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          # The final link/device-link (nvlink) phase is memory-heavy. Hosted runners ship
+          # with only ~3 GB of swap; run 50478364597 thrashed and the VM became unresponsive
+          # during that phase. Top swap up to >=16 GB total before building.
+          cur_mib=$(free -m | awk '/^Swap:/{print $2}')
+          echo "current swap: ${cur_mib:-0} MiB"
+          need_mib=$((16384 - ${cur_mib:-0}))
+          if [ "${need_mib:-0}" -gt 0 ]; then
+            sudo fallocate -l "${need_mib}M" /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count="$need_mib"
             sudo chmod 600 /swapfile
             sudo mkswap /swapfile
             sudo swapon /swapfile
           fi
           free -h
 
+      - name: Start memory watchdog (logs every 20s during build)
+        run: |
+          nohup bash -c 'while true; do
+            echo "--- $(date -u +%H:%M:%S) ---";
+            free -m | head -3;
+            ps -eo pid,rss,comm --sort=-rss | head -6;
+            sleep 20;
+          done' > "$RUNNER_TEMP/memwatch.log" 2>&1 &
+          echo "watchdog started (pid $!)"
+
       - name: Build (Release)
         run: cmake --build "$BUILD_DIR" --parallel --target $BUILD_TARGETS
 
       - name: Show binary info and dependencies (diagnostic)
+        if: always()
         continue-on-error: true
         run: |
-          file "$BUILD_DIR/apps/infernix-serve"
+          file "$BUILD_DIR/apps/infernix-serve" || true
           ldd  "$BUILD_DIR/apps/infernix-serve" || true
           readelf -d "$BUILD_DIR/apps/infernix-serve" | grep NEEDED || true
           ccache -s || true
+          echo "=== memory watchdog (last 60 lines) ==="
+          tail -n 60 "$RUNNER_TEMP/memwatch.log" 2>/dev/null || true
 
       - name: Smoke test (infernix-serve --help; requires libcuda.so.1)
         continue-on-error: true
